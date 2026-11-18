@@ -1,0 +1,199 @@
+# =====================================================================
+# Pedidos360 - Infraestructura Kafka (3 Zookeeper + 3 brokers)
+# Levantar:  docker compose -f docker-compose.kafka.yml --env-file .env up -d
+# =====================================================================
+
+# ---------------------------------------------------------------------
+# Bloque reutilizable (ancla YAML) con la configuración común de los
+# brokers. Cada broker lo "hereda" con  <<: *kafka-common-env  y solo
+# agrega lo que lo hace distinto (ID y listeners).
+# ---------------------------------------------------------------------
+x-kafka-common-env: &kafka-common-env
+  # Los 3 brokers se registran en el ensamble completo de Zookeeper
+  KAFKA_ZOOKEEPER_CONNECT: "zookeeper1:2181,zookeeper2:2181,zookeeper3:2181"
+
+  # Dos "puertas" de entrada al broker:
+  #  - INTERNAL: la usan los contenedores dentro de kafka-net (brokers entre sí, Kafka UI, script)
+  #  - EXTERNAL: la usan los microservicios desde fuera del servidor (IP/DNS pública)
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT"
+  KAFKA_INTER_BROKER_LISTENER_NAME: "INTERNAL"
+
+  # Tópicos internos (__consumer_offsets y transacciones) también replicados en los 3 brokers
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+
+  # Con acks=all, una escritura se confirma solo si al menos 2 réplicas la tienen.
+  # Así toleramos la caída de 1 broker sin perder datos ni dejar de escribir.
+  KAFKA_MIN_INSYNC_REPLICAS: 2
+  KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+
+  # Los tópicos los crea SOLO create-topics.sh (evita tópicos "fantasma" por errores de tipeo)
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+
+  # Memoria de la JVM de cada broker.
+  # Por defecto Kafka reserva 1 GB de heap por broker; con 3 brokers + 3 Zookeeper
+  # eso no cabe en una máquina modesta. Kafka guarda los mensajes en disco y se apoya
+  # en la caché de páginas del sistema operativo (memoria FUERA del heap), así que
+  # un heap chico (256-512 MB) basta para el volumen de un proyecto académico y deja
+  # RAM libre para el SO. -Xms = memoria inicial, -Xmx = máximo permitido.
+  KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
+
+# Configuración común de los Zookeeper
+x-zookeeper-common-env: &zookeeper-common-env
+  ZOOKEEPER_CLIENT_PORT: 2181
+  ZOOKEEPER_TICK_TIME: 2000     # "latido" base en ms
+  ZOOKEEPER_INIT_LIMIT: 5       # ticks que un seguidor tiene para conectarse al líder
+  ZOOKEEPER_SYNC_LIMIT: 2       # ticks máximos de desfase antes de considerarlo caído
+  # Formato host:puertoSeguidores:puertoElección (2888 sincroniza datos, 3888 elige líder)
+  ZOOKEEPER_SERVERS: "zookeeper1:2888:3888;zookeeper2:2888:3888;zookeeper3:2888:3888"
+  # Zookeeper es liviano: con 128-256 MB le sobra
+  KAFKA_HEAP_OPTS: "-Xms128m -Xmx256m"
+  # Habilita el comando "ruok" que usa el healthcheck
+  KAFKA_OPTS: "-Dzookeeper.4lw.commands.whitelist=ruok,srvr"
+
+# Healthcheck de Zookeeper: le pregunta "ruok?" (are you ok?) y espera "imok"
+x-zookeeper-healthcheck: &zookeeper-healthcheck
+  test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/localhost/2181 && echo ruok >&3 && grep -q imok <&3'"]
+  interval: 10s
+  timeout: 5s
+  retries: 10
+  start_period: 20s
+
+# Healthcheck del broker: pide las versiones de la API por el listener interno.
+# Se sobreescribe KAFKA_HEAP_OPTS para que esta herramienta (otra JVM) use poca RAM.
+x-kafka-healthcheck: &kafka-healthcheck
+  test: ["CMD-SHELL", "KAFKA_HEAP_OPTS='-Xms32m -Xmx64m' kafka-broker-api-versions --bootstrap-server localhost:29092 > /dev/null 2>&1"]
+  interval: 30s
+  timeout: 20s
+  retries: 10
+  start_period: 40s
+
+# Los brokers arrancan solo cuando los 3 Zookeeper están sanos
+x-kafka-depends-on: &kafka-depends-on
+  zookeeper1:
+    condition: service_healthy
+  zookeeper2:
+    condition: service_healthy
+  zookeeper3:
+    condition: service_healthy
+
+services:
+  # ------------------------------ ZOOKEEPER ------------------------------
+  zookeeper1:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: zookeeper1
+    hostname: zookeeper1
+    restart: unless-stopped
+    environment:
+      <<: *zookeeper-common-env
+      ZOOKEEPER_SERVER_ID: 1
+    volumes:
+      - zk1-data:/var/lib/zookeeper/data
+      - zk1-log:/var/lib/zookeeper/log
+    healthcheck: *zookeeper-healthcheck
+    networks: [kafka-net]
+
+  zookeeper2:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: zookeeper2
+    hostname: zookeeper2
+    restart: unless-stopped
+    environment:
+      <<: *zookeeper-common-env
+      ZOOKEEPER_SERVER_ID: 2
+    volumes:
+      - zk2-data:/var/lib/zookeeper/data
+      - zk2-log:/var/lib/zookeeper/log
+    healthcheck: *zookeeper-healthcheck
+    networks: [kafka-net]
+
+  zookeeper3:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: zookeeper3
+    hostname: zookeeper3
+    restart: unless-stopped
+    environment:
+      <<: *zookeeper-common-env
+      ZOOKEEPER_SERVER_ID: 3
+    volumes:
+      - zk3-data:/var/lib/zookeeper/data
+      - zk3-log:/var/lib/zookeeper/log
+    healthcheck: *zookeeper-healthcheck
+    networks: [kafka-net]
+
+  # ------------------------------- BROKERS -------------------------------
+  # Cada broker escucha en dos puertos:
+  #   29092 -> INTERNAL (solo dentro de kafka-net, NO se publica hacia afuera)
+  #   909X  -> EXTERNAL (se publica en el servidor; se anuncia con KAFKA_PUBLIC_HOST)
+  kafka1:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: kafka1
+    hostname: kafka1
+    restart: unless-stopped
+    depends_on: *kafka-depends-on
+    ports:
+      - "9092:9092"
+    environment:
+      <<: *kafka-common-env
+      KAFKA_BROKER_ID: 1
+      KAFKA_LISTENERS: "INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9092"
+      KAFKA_ADVERTISED_LISTENERS: "INTERNAL://kafka1:29092,EXTERNAL://${KAFKA_PUBLIC_HOST:?Define KAFKA_PUBLIC_HOST en .env}:9092"
+    volumes:
+      - kafka1-data:/var/lib/kafka/data
+    healthcheck: *kafka-healthcheck
+    networks: [kafka-net]
+
+  kafka2:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: kafka2
+    hostname: kafka2
+    restart: unless-stopped
+    depends_on: *kafka-depends-on
+    ports:
+      - "9093:9093"
+    environment:
+      <<: *kafka-common-env
+      KAFKA_BROKER_ID: 2
+      KAFKA_LISTENERS: "INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9093"
+      KAFKA_ADVERTISED_LISTENERS: "INTERNAL://kafka2:29092,EXTERNAL://${KAFKA_PUBLIC_HOST:?Define KAFKA_PUBLIC_HOST en .env}:9093"
+    volumes:
+      - kafka2-data:/var/lib/kafka/data
+    healthcheck: *kafka-healthcheck
+    networks: [kafka-net]
+
+  kafka3:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: kafka3
+    hostname: kafka3
+    restart: unless-stopped
+    depends_on: *kafka-depends-on
+    ports:
+      - "9094:9094"
+    environment:
+      <<: *kafka-common-env
+      KAFKA_BROKER_ID: 3
+      KAFKA_LISTENERS: "INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9094"
+      KAFKA_ADVERTISED_LISTENERS: "INTERNAL://kafka3:29092,EXTERNAL://${KAFKA_PUBLIC_HOST:?Define KAFKA_PUBLIC_HOST en .env}:9094"
+    volumes:
+      - kafka3-data:/var/lib/kafka/data
+    healthcheck: *kafka-healthcheck
+    networks: [kafka-net]
+
+# Red propia con nombre fijo "kafka-net" para que Kafka UI (otro compose) se pueda unir
+networks:
+  kafka-net:
+    name: kafka-net
+    driver: bridge
+
+# Volúmenes nombrados: los datos sobreviven a "docker compose down" (no a "down -v")
+volumes:
+  zk1-data:
+  zk1-log:
+  zk2-data:
+  zk2-log:
+  zk3-data:
+  zk3-log:
+  kafka1-data:
+  kafka2-data:
+  kafka3-data:

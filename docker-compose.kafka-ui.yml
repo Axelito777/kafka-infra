@@ -1,0 +1,29 @@
+# =====================================================================
+# Pedidos360 - Kafka UI (panel web para ver brokers, tópicos y mensajes)
+# Requiere que docker-compose.kafka.yml ya esté arriba (crea la red kafka-net).
+# Levantar:  docker compose -f docker-compose.kafka-ui.yml up -d
+#
+# OJO: Kafka UI NO tiene login. Restringe el puerto 8080 a tu IP en el
+# Security Group de AWS.
+# =====================================================================
+services:
+  kafka-ui:
+    image: provectuslabs/kafka-ui:v0.7.2
+    container_name: kafka-ui
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: "pedidos360"
+      # Se conecta por el listener INTERNAL (nombres de contenedor dentro de kafka-net)
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: "kafka1:29092,kafka2:29092,kafka3:29092"
+      # Evita que se cambie la configuración desde la web
+      DYNAMIC_CONFIG_ENABLED: "false"
+      # Limita la memoria de la JVM de Kafka UI
+      JAVA_OPTS: "-Xms128m -Xmx256m"
+    networks: [kafka-net]
+
+# La red ya existe (la creó el compose de Kafka), por eso es "external"
+networks:
+  kafka-net:
+    external: true
