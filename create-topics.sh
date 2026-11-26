@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =====================================================================
-# Pedidos360 - Crea los 2 únicos tópicos del proyecto.
+# Pedidos360 - Crea los 3 únicos tópicos del proyecto.
 #  - Espera a que los 3 brokers estén registrados.
 #  - Es idempotente: si el tópico ya existe, no falla (--if-not-exists).
 # Uso (en el servidor de Kafka):  ./create-topics.sh
@@ -53,11 +53,14 @@ crear_topico() {
 
 crear_topico "payment-attempts" 604800000   # 7 días
 crear_topico "user-events"      86400000    # 1 día
+crear_topico "order-events"     604800000   # 7 días (historial de pedidos para reportes-service)
 
 echo ">> Estado final de los tópicos:"
 kafka_cmd kafka-topics --bootstrap-server "$BOOTSTRAP" --describe \
   --topic payment-attempts
 kafka_cmd kafka-topics --bootstrap-server "$BOOTSTRAP" --describe \
   --topic user-events
+kafka_cmd kafka-topics --bootstrap-server "$BOOTSTRAP" --describe \
+  --topic order-events
 
 echo ">> Listo."

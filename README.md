@@ -1,13 +1,14 @@
 # kafka-infra — Clúster Kafka de Pedidos360
 
 Levanta **3 Zookeeper + 3 brokers Kafka** (`confluentinc/cp-kafka:7.5.0`) y, aparte, **Kafka UI**.
-Lo usan `ms-pago` (tópico `payment-attempts`) y `ms-analytics-recommendations` (tópico `user-events`).
+Lo usan `ms-pago` (tópico `payment-attempts`), `ms-analytics-recommendations` (tópico `user-events`) y
+`orders-service` → `reportes-service` (tópico `order-events`, retención 7 días, grupo `reports-group`).
 
 | Archivo | Para qué sirve |
 |---|---|
 | `docker-compose.kafka.yml` | Zookeeper ×3 + brokers ×3, red `kafka-net`, volúmenes |
 | `docker-compose.kafka-ui.yml` | Panel web Kafka UI (puerto 8080) |
-| `create-topics.sh` | Crea los 2 tópicos (idempotente) |
+| `create-topics.sh` | Crea los 3 tópicos (idempotente) |
 | `.env.example` | Plantilla con `KAFKA_PUBLIC_HOST` |
 
 ---
@@ -100,7 +101,7 @@ KAFKA_BOOTSTRAP_SERVERS=<KAFKA_PUBLIC_HOST>:9092,<KAFKA_PUBLIC_HOST>:9093,<KAFKA
 
 Abre `http://<KAFKA_PUBLIC_HOST>:8080`:
 1. **Brokers** → deben aparecer 3 (IDs 1, 2, 3).
-2. **Topics** → solo `payment-attempts` y `user-events`, cada uno con 3 particiones y replication factor 3.
+2. **Topics** → solo `payment-attempts`, `user-events` y `order-events`, cada uno con 3 particiones y replication factor 3.
    Entra a uno → pestaña **Settings** para ver `retention.ms` y `min.insync.replicas=2`.
 3. **Messages** → mensajes publicados por los microservicios.
 4. **Consumers** → grupos de consumidores y su *lag* (cuánto les falta por leer).
